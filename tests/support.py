@@ -24,6 +24,7 @@ __all__ = [
     "NO_MATCH_MESSAGE",
     "build_agg_result",
     "fake_host",
+    "ok_nornir",
 ]
 
 
@@ -69,6 +70,14 @@ class FakeNornir:
         self.closed_failed_hosts = on_failed
 
 
+def ok_nornir(hosts: dict[str, Host] | None = None) -> FakeNornir:
+    """Build a FakeNornir whose run succeeds with "ok" (reported for "router1")."""
+    return FakeNornir(
+        hosts={"router1": fake_host()} if hosts is None else hosts,
+        agg_result=build_agg_result(Result(host=None, result="ok")),
+    )
+
+
 # Every tool that opens connections: (callable, kwargs needed to invoke it).
 CONNECTION_TOOLS = [
     pytest.param(run_netmiko_command, {"command": "show version"}, id="run_netmiko_command"),
@@ -80,12 +89,14 @@ CONNECTION_TOOLS = [
 
 
 class FakeResponse:
-    def __init__(self, payload=None, text=""):
+    def __init__(self, payload=None, text="", status_error=None):
         self._payload = payload
         self.text = text
+        self._status_error = status_error
 
     def raise_for_status(self):
-        return None
+        if self._status_error is not None:
+            raise self._status_error
 
     def json(self):
         if self._payload is None:

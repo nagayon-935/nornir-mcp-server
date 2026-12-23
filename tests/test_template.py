@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+from jinja2.exceptions import SecurityError
 from nornir.core.inventory import Host
 
 from server import _JINJA_ENV, custom_template_task
@@ -33,3 +35,9 @@ class TestCustomTemplateTask:
 
         assert "supersecret" not in result.result
         assert "admin" not in result.result
+
+    def test_sandbox_blocks_access_to_python_internals(self):
+        template = _JINJA_ENV.from_string("{{ ''.__class__.__mro__ }}")
+
+        with pytest.raises(SecurityError):
+            custom_template_task(self._build_task(), template)
