@@ -1,4 +1,9 @@
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from nornir.core import Nornir
@@ -21,12 +26,13 @@ from server import (
     run_netmiko_config,
     run_serial_command,
 )
-from tests.support import CONNECTION_TOOLS, NO_MATCH_MESSAGE, FakeNornir, build_agg_result, fake_host
+from tests.support import CONNECTION_TOOLS, NO_MATCH_MESSAGE, FakeNornir, fake_host, ok_nornir
 
 
 class TestGetNornir:
-    def test_initializes_with_config_file_and_no_filter_by_default(self, monkeypatch):
-        init_calls = []
+    @pytest.fixture
+    def init_nornir(self, monkeypatch):
+        """Replace InitNornir; exposes its calls and the object it returns."""
 
         class RecordingNornir:
             def __init__(self):
@@ -36,40 +42,32 @@ class TestGetNornir:
                 self.filters.append(f_obj)
                 return self
 
-        fake_nr = RecordingNornir()
+        recorder = SimpleNamespace(calls=[], nr=RecordingNornir())
 
         def fake_init_nornir(**kwargs):
-            init_calls.append(kwargs)
-            return fake_nr
+            recorder.calls.append(kwargs)
+            return recorder.nr
 
         monkeypatch.setattr(server, "InitNornir", fake_init_nornir)
+        return recorder
 
+    def test_initializes_with_config_file_and_no_filter_by_default(self, init_nornir):
         result = _get_nornir()
 
-        assert result is fake_nr
-        assert init_calls == [{"config_file": str(server.CONFIG_FILE)}]
-        assert fake_nr.filters == []
+        assert result is init_nornir.nr
+        assert init_nornir.calls == [{"config_file": str(server.CONFIG_FILE)}]
+        assert init_nornir.nr.filters == []
 
-    def test_applies_filter_and_num_workers_when_specified(self, monkeypatch):
-        init_calls = []
-        filter_calls = []
-
-        class RecordingNornir:
-            def filter(self, f_obj):
-                filter_calls.append(f_obj)
-                return self
-
-        monkeypatch.setattr(server, "InitNornir", lambda **kwargs: (init_calls.append(kwargs), RecordingNornir())[1])
-
+    def test_applies_filter_and_num_workers_when_specified(self, init_nornir):
         _get_nornir(filter_criteria={"role": "core", "site": "tokyo"}, num_workers=1)
 
-        assert init_calls == [
+        assert init_nornir.calls == [
             {
                 "config_file": str(server.CONFIG_FILE),
                 "runner": {"plugin": "threaded", "options": {"num_workers": 1}},
             }
         ]
-        assert len(filter_calls) == 1
+        assert len(init_nornir.nr.filters) == 1
 
 
 class TestNoHostsShortCircuit:
@@ -92,8 +90,7 @@ class TestConnectionCleanup:
 
     @pytest.mark.parametrize("tool,kwargs", CONNECTION_TOOLS)
     def test_closes_connections_on_success(self, patched_nornir, tool, kwargs):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir())
 
         assert json.loads(tool(**kwargs)) == {"router1": {"output": "ok"}}
         assert nr.closed is True
@@ -112,8 +109,7 @@ class TestConnectionCleanup:
 
 class TestToolRunnerArguments:
     def test_serial_command_forces_single_worker_and_passes_command(self, patched_nornir):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir())
 
         run_serial_command("show version", filter_criteria={"site": "tokyo"})
 
@@ -124,8 +120,7 @@ class TestToolRunnerArguments:
         assert nr.run_calls == [(custom_serial_task, {"command": "show version"})]
 
     def test_netmiko_command_forwards_command_and_textfsm_flag(self, patched_nornir):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir())
 
         run_netmiko_command("show ip int brief", filter_criteria={"role": "core"}, use_textfsm=True)
 
@@ -133,8 +128,7 @@ class TestToolRunnerArguments:
         assert nr.run_calls == [(netmiko_send_command, {"command_string": "show ip int brief", "use_textfsm": True})]
 
     def test_netmiko_config_forwards_config_commands(self, patched_nornir):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir())
 
         run_netmiko_config(["interface Gi0/1", "description uplink"], filter_criteria={"role": "core"})
 
@@ -142,8 +136,7 @@ class TestToolRunnerArguments:
         assert nr.run_calls == [(netmiko_send_config, {"config_commands": ["interface Gi0/1", "description uplink"]})]
 
     def test_http_request_forwards_method_path_and_json_data(self, patched_nornir):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir())
 
         run_http_request("POST", "/api/v1/items", filter_criteria={"site": "tokyo"}, json_data={"key": "val"})
 
@@ -159,8 +152,7 @@ class TestToolRunnerArguments:
         [param for param in CONNECTION_TOOLS if param.id != "run_serial_command"],
     )
     def test_other_tools_leave_worker_count_to_config(self, patched_nornir, tool, kwargs):
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        patched_nornir(FakeNornir(hosts={"router1": fake_host()}, agg_result=agg_result))
+        patched_nornir(ok_nornir())
 
         tool(**kwargs)
 
@@ -175,8 +167,7 @@ class TestToolRunnerArguments:
             return original_from_string(source, *args, **kwargs)
 
         monkeypatch.setattr(_JINJA_ENV, "from_string", counting_from_string)
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        nr = patched_nornir(FakeNornir(hosts={"r1": fake_host(), "r2": fake_host()}, agg_result=agg_result))
+        nr = patched_nornir(ok_nornir({"r1": fake_host(), "r2": fake_host()}))
 
         generate_config("hostname {{ host.name }}")
 
@@ -226,3 +217,21 @@ def test_failed_nornir_hosts_have_their_connections_closed(monkeypatch):
     assert output["failed"] == {"error": "command failed after connecting"}
     assert sorted(closed_hosts) == ["failed", "healthy"]
     assert all(not host.connections for host in hosts.values())
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("", Path(server.__file__).parent / "config.yaml"), ("/etc/nornir/config.yaml", Path("/etc/nornir/config.yaml"))],
+)
+def test_config_file_resolution(value, expected):
+    """CONFIG_FILE is resolved at import time, so check it in a fresh interpreter."""
+    completed = subprocess.run(
+        [sys.executable, "-c", "import server; print(server.CONFIG_FILE)"],
+        cwd=Path(server.__file__).parent,
+        env={**os.environ, "NORNIR_MCP_CONFIG": value},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert Path(completed.stdout.strip()) == expected

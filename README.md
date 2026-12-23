@@ -115,6 +115,7 @@ The following tools are currently exposed to AI agents.
 ### `get_inventory`
 Returns the hosts and their metadata from the current inventory, optionally filtered.
 * **Args**: `filter_criteria` (e.g. `{"site": "tokyo"}`)
+* For every tool, `filter_criteria` can match data fields and the host attributes `name`, `hostname`, `platform`, `port`, `groups`, and `has_parent_group`. Filtering on credentials or other host attributes is rejected, because whether hosts match would reveal their values. If a data field shares a restricted name, use `data__<field>`.
 * Returned `data` includes values inherited from groups and defaults; host values take precedence.
 
 ### `run_netmiko_command`
@@ -124,6 +125,7 @@ Runs a `show`-style command in parallel across the filtered target devices.
 ### `run_http_request`
 Sends an HTTP request to the REST API endpoint of each filtered target device.
 * **Args**: `method` (GET/POST/etc.), `path` (API path), `filter_criteria`, `json_data`
+* ⚠️ Methods other than GET/HEAD/OPTIONS can change device state. The tool description instructs the agent to confirm with you before using them.
 * Configure the target host's inventory data (`host.data`) with `base_url` (e.g. `https://192.168.1.1`), `http_headers`, `tls_verify` (True/False), and `http_timeout` (seconds, defaults to 10) as needed.
 * These settings can also be defined in group or default data. Host values override inherited values.
 
@@ -144,7 +146,7 @@ Renders a Jinja2 template (in a sandboxed environment) to generate configuration
 ### `run_netmiko_config`
 ⚠️ **This is a destructive operation that changes device configuration.** Deploys the given configuration commands (or a generated config) to the target devices in parallel.
 * **Args**: `commands` (list of configuration commands to deploy), `filter_criteria`
-* This is the only write path in the server. The tool description instructs the agent to confirm with you before calling it — keep a human in the loop for this tool.
+* This is the dedicated configuration write path, but not the only way to change a device: `run_http_request` can write through REST APIs, and `run_netmiko_command` / `run_serial_command` send whatever command they are given. The tool description instructs the agent to confirm with you before calling it — keep a human in the loop for this tool.
 
 ## Testing
 

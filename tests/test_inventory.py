@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 from nornir.core.inventory import Defaults, Group, Host, ParentGroups
-from nornir.core.task import Result
 
 import server
 from server import (
@@ -17,7 +16,7 @@ from server import (
     get_inventory,
     run_http_request,
 )
-from tests.support import FakeClient, FakeConnectHandler, FakeNornir, FakeResponse, build_agg_result, fake_host
+from tests.support import FakeClient, FakeNornir, FakeResponse, fake_host, ok_nornir
 
 
 class TestInheritedHostData:
@@ -53,22 +52,13 @@ class TestInheritedHostData:
         assert client.requests[0]["headers"] == {"X-Auth": "group-token"}
         assert client.requests[0]["timeout"] == 25.0
 
-    def test_http_fan_out_selects_client_using_inherited_tls_setting(self, host, patched_nornir, monkeypatch):
-        created = []
-
-        class RecordingClient:
-            def __init__(self, verify, timeout):
-                created.append(verify)
-
-            def close(self):
-                pass
-
-        monkeypatch.setattr(server.httpx, "Client", RecordingClient)
-        patched_nornir(FakeNornir(hosts={host.name: host}, agg_result=build_agg_result(Result(host=None, result="ok"))))
+    def test_http_fan_out_selects_client_using_inherited_tls_setting(self, host, patched_nornir, patched_http_client):
+        created = patched_http_client()
+        patched_nornir(ok_nornir({host.name: host}))
 
         run_http_request("GET", "/api")
 
-        assert created == [False]
+        assert [client.verify for client in created] == [False]
 
     def test_host_settings_override_group_and_default_settings(self, host):
         host.data.update(tls_verify=True, http_timeout=3)
@@ -76,13 +66,10 @@ class TestInheritedHostData:
         assert _get_tls_verify(host) is True
         assert _get_http_timeout(host) == 3.0
 
-    def test_serial_request_uses_group_settings(self, host, monkeypatch):
-        FakeConnectHandler.instances = []
-        monkeypatch.setattr(server, "ConnectHandler", FakeConnectHandler)
-
+    def test_serial_request_uses_group_settings(self, host, connect_handler):
         custom_serial_task(SimpleNamespace(host=host), "show version")
 
-        assert FakeConnectHandler.instances[0].params["serial_settings"] == {"port": "/dev/ttyUSB0", "baudrate": 9600}
+        assert connect_handler.instances[0].params["serial_settings"] == {"port": "/dev/ttyUSB0", "baudrate": 9600}
 
     def test_inventory_includes_group_and_default_data(self, host, patched_nornir):
         patched_nornir(FakeNornir(hosts={host.name: host}))

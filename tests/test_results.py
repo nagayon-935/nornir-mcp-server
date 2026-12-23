@@ -21,6 +21,13 @@ class TestFormatAggResult:
 
         assert output == {"router1": {"error": "connection refused"}}
 
+    def test_names_the_exception_type_when_it_has_no_message(self):
+        agg_result = build_agg_result(Result(host=None, failed=True, exception=TimeoutError()))
+
+        output = json.loads(_format_agg_result(agg_result))
+
+        assert output == {"router1": {"error": "TimeoutError"}}
+
     def test_falls_back_to_result_text_when_failed_without_exception(self):
         agg_result = build_agg_result(Result(host=None, failed=True, result="Traceback: something went wrong"))
 

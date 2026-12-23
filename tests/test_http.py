@@ -1,12 +1,15 @@
+import json
 import logging
 from types import SimpleNamespace
 
 import pytest
-from nornir.core.task import Result
+from nornir.core import Nornir
+from nornir.core.inventory import Host, Inventory
+from nornir.plugins.runners import SerialRunner
 
 import server
-from server import _get_http_timeout, _get_tls_verify, custom_http_task, run_http_request
-from tests.support import FakeClient, FakeNornir, FakeResponse, build_agg_result, fake_host
+from server import _build_http_url, _get_http_timeout, _get_tls_verify, custom_http_task, run_http_request
+from tests.support import FakeClient, FakeNornir, FakeResponse, fake_host, ok_nornir
 
 
 class TestHostHttpSettings:
@@ -32,6 +35,25 @@ class TestHostHttpSettings:
     def test_http_timeout_is_overridable_per_host(self):
         assert _get_http_timeout(fake_host(http_timeout=45)) == 45.0
 
+    @pytest.mark.parametrize("value", [True, False, 0, -1, float("nan"), float("inf"), "soon", [5]])
+    def test_http_timeout_rejects_values_that_are_not_positive_seconds(self, value):
+        with pytest.raises(ValueError, match="http_timeout.*router1"):
+            _get_http_timeout(fake_host(http_timeout=value))
+
+
+class TestBuildHttpUrl:
+    @pytest.mark.parametrize(
+        "base_url,path,expected",
+        [
+            ("https://dev.example/api", "", "https://dev.example/api"),
+            ("https://dev.example/api/", "", "https://dev.example/api/"),
+            ("https://dev.example/api", "?limit=10", "https://dev.example/api?limit=10"),
+            ("https://dev.example/api/", "/items?limit=10", "https://dev.example/api/items?limit=10"),
+        ],
+    )
+    def test_adds_a_separator_only_when_there_is_a_path_to_join(self, base_url, path, expected):
+        assert _build_http_url(fake_host(base_url=base_url), path) == expected
+
 
 class TestCustomHttpTask:
     def _run(self, data, response, method="GET", path="/api/v1/system", json_data=None):
@@ -52,6 +74,13 @@ class TestCustomHttpTask:
         _, request = self._run({}, FakeResponse(payload={"ok": True}))
 
         assert request["url"] == "https://192.168.1.1/api/v1/system"
+
+    @pytest.mark.parametrize(
+        "hostname,expected",
+        [("2001:db8::1", "https://[2001:db8::1]/api"), ("router1.example", "https://router1.example/api")],
+    )
+    def test_brackets_ipv6_literals_in_the_default_base_url(self, hostname, expected):
+        assert _build_http_url(fake_host(hostname=hostname), "/api") == expected
 
     def test_raises_when_neither_base_url_nor_hostname_set(self):
         host = fake_host(hostname=None)
@@ -92,51 +121,30 @@ class TestCustomHttpTask:
 
         assert result.result == "plain body"
 
+    def test_raises_on_http_error_status_instead_of_returning_the_body(self):
+        response = FakeResponse(payload={"error": "denied"}, status_error=RuntimeError("403 Forbidden"))
+
+        with pytest.raises(RuntimeError, match="403 Forbidden"):
+            self._run({}, response)
+
 
 class TestHttpClientFanOut:
-    def test_builds_one_client_per_distinct_tls_verify_value(self, patched_nornir, monkeypatch):
-        created = []
-
-        class RecordingClient:
-            def __init__(self, verify, timeout):
-                self.verify = verify
-                self.closed = False
-                created.append(self)
-
-            def close(self):
-                self.closed = True
-
-        monkeypatch.setattr(server.httpx, "Client", lambda verify, timeout: RecordingClient(verify, timeout))
+    def test_builds_one_client_per_distinct_tls_verify_value(self, patched_nornir, patched_http_client):
+        created = patched_http_client()
         hosts = {
             "secure": fake_host(),
             "also_secure": fake_host(tls_verify=True),
             "insecure": fake_host(tls_verify=False),
         }
-        agg_result = build_agg_result(Result(host=None, result="ok"))
-        patched_nornir(FakeNornir(hosts=hosts, agg_result=agg_result))
+        patched_nornir(ok_nornir(hosts))
 
         run_http_request("GET", "/api")
 
         assert sorted(client.verify for client in created) == [False, True]
         assert all(client.closed for client in created)
 
-    def test_closes_existing_clients_when_later_client_creation_fails(self, patched_nornir, monkeypatch):
-        created = []
-
-        class RecordingClient:
-            closed = False
-
-            def close(self):
-                self.closed = True
-
-        def create_client(**kwargs):
-            if created:
-                raise RuntimeError("client initialization failed")
-            client = RecordingClient()
-            created.append(client)
-            return client
-
-        monkeypatch.setattr(server.httpx, "Client", create_client)
+    def test_closes_existing_clients_when_later_client_creation_fails(self, patched_nornir, patched_http_client):
+        created = patched_http_client(fail_creation_after=1)
         nr = patched_nornir(FakeNornir(hosts={"r1": fake_host(), "r2": fake_host(tls_verify=False)}))
 
         output = run_http_request("GET", "/api")
@@ -146,28 +154,30 @@ class TestHttpClientFanOut:
         assert nr.closed is True
         assert nr.run_calls == []
 
-    def test_closes_all_resources_even_when_a_client_close_raises(self, patched_nornir, monkeypatch):
-        created = []
-
-        class RecordingClient:
-            def __init__(self, **kwargs):
-                self.closed = False
-                created.append(self)
-
-            def close(self):
-                self.closed = True
-                raise RuntimeError("client close failed")
-
-        monkeypatch.setattr(server.httpx, "Client", RecordingClient)
-        nr = patched_nornir(
-            FakeNornir(
-                hosts={"r1": fake_host(), "r2": fake_host(tls_verify=False)},
-                agg_result=build_agg_result(Result(host=None, result="ok")),
-            )
-        )
+    def test_closes_all_resources_even_when_a_client_close_raises(self, patched_nornir, patched_http_client):
+        created = patched_http_client(close_error=RuntimeError("client close failed"))
+        nr = patched_nornir(ok_nornir({"r1": fake_host(), "r2": fake_host(tls_verify=False)}))
 
         output = run_http_request("GET", "/api")
 
         assert "client close failed" in output
         assert all(client.closed for client in created)
         assert nr.closed is True
+
+    def test_invalid_tls_verify_fails_only_the_misconfigured_host(self, monkeypatch):
+        """Uses the real runner, since per-host isolation is Nornir's doing."""
+        client = FakeClient(FakeResponse(payload={"ok": True}))
+        client.close = lambda: None
+        hosts = {
+            "good": Host(name="good", hostname="192.0.2.1"),
+            "bad": Host(name="bad", hostname="192.0.2.2", data={"tls_verify": "no"}),
+        }
+        nr = Nornir(inventory=Inventory(hosts=hosts), runner=SerialRunner())
+        monkeypatch.setattr(server, "_get_nornir", lambda *args, **kwargs: nr)
+        monkeypatch.setattr(server.httpx, "Client", lambda **kwargs: client)
+
+        output = json.loads(run_http_request("GET", "/api"))
+
+        assert output["good"] == {"output": {"ok": True}}
+        assert "Invalid 'tls_verify' value 'no'" in output["bad"]["error"]
+        assert len(client.requests) == 1

@@ -1,7 +1,9 @@
+import ipaddress
 import json
 import logging
+import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -21,11 +23,14 @@ from nornir_netmiko.tasks import netmiko_send_command, netmiko_send_config
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nornir-mcp-server")
 
-CONFIG_FILE = Path(os.environ.get("NORNIR_MCP_CONFIG", str(Path(__file__).parent / "config.yaml")))
+# An empty NORNIR_MCP_CONFIG counts as unset: Path("") would point at the CWD.
+CONFIG_FILE = Path(os.environ.get("NORNIR_MCP_CONFIG") or Path(__file__).parent / "config.yaml")
 # Default per-request HTTP timeout; override per host with 'http_timeout' in host.data.
 HTTP_TIMEOUT = 10.0
 SERIAL_DEVICE_TYPE_SUFFIX = "_serial"
 NO_MATCH_MESSAGE = "No hosts matched the filter criteria."
+# Host attributes that filter_criteria may name; every other one is off limits.
+FILTERABLE_HOST_ATTRIBUTES = frozenset({"name", "hostname", "platform", "port", "groups", "data", "has_parent_group"})
 
 # Mirrors the direct imports above (and pyproject.toml): `mcp install` builds its
 # isolated environment from this list, so a missing entry breaks that path at import.
@@ -38,8 +43,26 @@ mcp = FastMCP(
 _JINJA_ENV = SandboxedEnvironment()
 
 
+def _validate_filter(filter_criteria: dict[str, Any]) -> None:
+    """Reject filters on Host attributes that the tools do not expose.
+
+    F resolves the first '__' segment as a Host attribute before looking at data, so
+    {"password__startswith": "a"} would reveal credentials through whether hosts match,
+    and method names such as 'open_connection' would be called.
+    """
+    for key in filter_criteria:
+        attribute = key.split("__")[0]
+        if attribute and hasattr(Host, attribute) and attribute not in FILTERABLE_HOST_ATTRIBUTES:
+            raise ValueError(
+                f"Cannot filter on '{attribute}': it is a restricted host attribute. "
+                f"For an inventory data field of that name, use 'data__{attribute}'."
+            )
+
+
 def _get_nornir(filter_criteria: dict[str, Any] | None = None, num_workers: int | None = None) -> Nornir:
     """Initialize Nornir and apply filtering if provided."""
+    if filter_criteria:
+        _validate_filter(filter_criteria)
     kwargs: dict[str, Any] = {}
     if num_workers is not None:
         kwargs["runner"] = {"plugin": "threaded", "options": {"num_workers": num_workers}}
@@ -48,6 +71,11 @@ def _get_nornir(filter_criteria: dict[str, Any] | None = None, num_workers: int 
         # F(**filter_criteria) allows matching by attributes like site, role, name, etc.
         nr = nr.filter(F(**filter_criteria))
     return nr
+
+
+def _describe_exception(exc: BaseException) -> str:
+    """Exception message, or the type name for exceptions raised without one."""
+    return str(exc) or type(exc).__name__
 
 
 def _format_agg_result(agg_result: AggregatedResult) -> str:
@@ -59,8 +87,8 @@ def _format_agg_result(agg_result: AggregatedResult) -> str:
             continue
         failed_result = next((result for result in multi_result if result.failed), None)
         if failed_result is not None:
-            result = failed_result
-            detail = str(result.exception) if result.exception else str(result.result)
+            exc = failed_result.exception
+            detail = _describe_exception(exc) if exc else str(failed_result.result)
             output_data[host_name] = {"error": detail}
         else:
             output_data[host_name] = {"output": multi_result[0].result}
@@ -88,9 +116,9 @@ def _run_tool(
                 return NO_MATCH_MESSAGE
             return _format_agg_result(run(nr, stack))
     except Exception as e:
-        prefix = f"{log_context.removesuffix(', ')}, " if log_context else ""
+        prefix = f"{log_context}, " if log_context else ""
         logger.exception(f"Error {action} ({prefix}filter={filter_criteria})")
-        return f"Error {action}: {str(e)}"
+        return f"Error {action}: {_describe_exception(e)}"
 
 
 def _host_metadata(host: Host) -> dict[str, Any]:
@@ -120,7 +148,7 @@ def get_inventory(filter_criteria: dict[str, Any] | None = None) -> str:
         return json.dumps(hosts_info, indent=2, default=str)
     except Exception as e:
         logger.exception(f"Error loading inventory (filter={filter_criteria})")
-        return f"Error loading inventory: {str(e)}"
+        return f"Error loading inventory: {_describe_exception(e)}"
 
 
 @mcp.tool()
@@ -153,7 +181,40 @@ def _get_tls_verify(host: Host) -> bool:
 def _get_http_timeout(host: Host) -> float:
     """Per-host request timeout; falls back to HTTP_TIMEOUT when unset."""
     timeout = host.get("http_timeout")
-    return HTTP_TIMEOUT if timeout is None else float(timeout)
+    if timeout is None:
+        return HTTP_TIMEOUT
+    try:
+        # bool is an int subclass, so float() would turn YAML true/false into 1s/0s.
+        seconds = math.nan if isinstance(timeout, bool) else float(timeout)
+    except (TypeError, ValueError):
+        seconds = math.nan
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise ValueError(
+            f"Invalid 'http_timeout' value {timeout!r} for host {host.name}; expected a positive number of seconds."
+        )
+    return seconds
+
+
+def _url_host(hostname: str) -> str:
+    """Bracket IPv6 literals, which are ambiguous with a port inside a URL."""
+    try:
+        is_ipv6 = ipaddress.ip_address(hostname).version == 6
+    except ValueError:
+        is_ipv6 = False
+    return f"[{hostname}]" if is_ipv6 else hostname
+
+
+def _build_http_url(host: Host, path: str) -> str:
+    """Join the path onto the host's 'base_url', defaulting to https://{hostname}."""
+    base_url = host.get("base_url")
+    if not base_url:
+        if not host.hostname:
+            raise ValueError(f"Cannot determine HTTP target for host {host.name}: set 'base_url' or 'hostname'.")
+        base_url = f"https://{_url_host(host.hostname)}"
+    if not path or path.startswith("?"):
+        # Nothing to join: a separator here would change which resource is requested.
+        return f"{base_url}{path}"
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
 
 def custom_http_task(
@@ -164,19 +225,12 @@ def custom_http_task(
     json_data: dict[str, Any] | None = None,
 ) -> Result:
     """Custom Nornir task to execute HTTP requests using shared clients."""
-    # Build base URL from host attributes
     host = task.host
-    base_url = host.get("base_url")
-    if not base_url:
-        if not host.hostname:
-            raise ValueError(f"Cannot determine HTTP target for host {host.name}: set 'base_url' or 'hostname'.")
-        base_url = f"https://{host.hostname}"
+    url = _build_http_url(host, path)
     headers = host.get("http_headers") or {}
     verify = _get_tls_verify(host)
     if not verify:
         logger.warning(f"TLS verification disabled for host {host.name}")
-
-    url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
     response = clients[verify].request(
         method=method, url=url, headers=headers, json=json_data, timeout=_get_http_timeout(host)
@@ -191,6 +245,17 @@ def custom_http_task(
     return Result(host=task.host, result=result)
 
 
+def _distinct_tls_verify(hosts: Iterable[Host]) -> set[bool]:
+    """TLS settings in use, skipping invalid ones: custom_http_task reports those per host."""
+    values: set[bool] = set()
+    for host in hosts:
+        try:
+            values.add(_get_tls_verify(host))
+        except ValueError:
+            continue
+    return values
+
+
 @mcp.tool()
 def run_http_request(
     method: str,
@@ -200,6 +265,7 @@ def run_http_request(
 ) -> str:
     """
     Run an HTTP API request (REST) concurrently on multiple hosts.
+    Methods other than GET/HEAD/OPTIONS can modify devices: confirm with the user before using them.
 
     Args:
         method: HTTP method (e.g., 'GET', 'POST', 'PUT').
@@ -214,9 +280,8 @@ def run_http_request(
     def run(nr: Nornir, stack: ExitStack) -> AggregatedResult:
         # Register cleanup immediately, including for partial initialization.
         # Clients are shared across threads, one per TLS verification setting.
-        verify_values = {_get_tls_verify(host) for host in nr.inventory.hosts.values()}
         clients: dict[bool, httpx.Client] = {}
-        for verify in verify_values:
+        for verify in _distinct_tls_verify(nr.inventory.hosts.values()):
             client = httpx.Client(verify=verify, timeout=HTTP_TIMEOUT)
             stack.callback(client.close)
             clients[verify] = client

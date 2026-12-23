@@ -1,11 +1,9 @@
 from types import SimpleNamespace
 
 import pytest
-from nornir.core.inventory import Host
+from nornir.core.inventory import ConnectionOptions, Host
 
-import server
 from server import _resolve_serial_device_type, custom_serial_task
-from tests.support import FakeConnectHandler
 
 
 class TestResolveSerialDeviceType:
@@ -30,27 +28,29 @@ class TestResolveSerialDeviceType:
 
 
 class TestCustomSerialTask:
-    @pytest.fixture
-    def connect_handler(self, monkeypatch):
-        FakeConnectHandler.instances = []
-        monkeypatch.setattr(server, "ConnectHandler", FakeConnectHandler)
-        return FakeConnectHandler
-
-    def _build_task(self, **overrides) -> SimpleNamespace:
+    def _build_task(self, data: dict | None = None) -> SimpleNamespace:
+        if data is None:
+            data = {"serial_settings": {"port": "/dev/ttyUSB0", "baudrate": 9600}}
         host = Host(
             name="router1",
             hostname="192.168.1.1",
-            platform=overrides.pop("platform", "cisco_ios"),
+            platform="cisco_ios",
             username="serial-user",
             password="serial-pass",
-            data=overrides.pop("data", {"serial_settings": {"port": "/dev/ttyUSB0", "baudrate": 9600}}),
+            data=data,
         )
         return SimpleNamespace(host=host)
 
     def test_uses_top_level_credentials_not_connection_options(self, connect_handler):
         # The asymmetry groups.yaml.example now documents: serial reads host.username
         # / host.password, never connection_options.netmiko.extras.
-        custom_serial_task(self._build_task(), "show version")
+        task = self._build_task()
+        extras = {"username": "extras-user", "password": "extras-pass"}
+        task.host.connection_options["netmiko"] = ConnectionOptions(
+            username="conn-user", password="conn-pass", extras=extras
+        )
+
+        custom_serial_task(task, "show version")
 
         params = connect_handler.instances[0].params
         assert params["username"] == "serial-user"
